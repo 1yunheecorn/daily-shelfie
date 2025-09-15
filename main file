@@ -1,0 +1,313 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+"""
+A minimal HTTP server that serves a 'sentence of the day' page. Each visitor
+receives a sentence that remains consistent until midnight in the Asia/Seoul
+timezone. After midnight, a new sentence is selected. Sentences are stored
+in a JSON file with entries containing 'text', 'book_title', and 'author'.
+
+Usage:
+    python server.py
+
+This will start a server on localhost:8000. Navigate to http://localhost:8000/
+in your browser to see the daily sentence.
+
+This script avoids external dependencies (like Flask) by using Python's
+built-in HTTP server modules and the zoneinfo timezone support introduced in
+Python 3.9.
+"""
+
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import parse_qs
+import json
+import os
+import random
+import datetime
+from zoneinfo import ZoneInfo
+import base64
+
+# Global visit counter. This will increment on each page view. In a real
+# deployment across multiple processes, consider using a persistent store.
+VISIT_COUNT = 0
+
+
+DATA_FILE = os.path.join(os.path.dirname(__file__), 'sentences.json')
+
+# Load the paper texture image and encode as base64 so it can be embedded
+# directly into the CSS as a data URI. This avoids the need for external
+# image requests.
+PAPER_PATH = os.path.join(os.path.dirname(__file__), 'paper_texture.png')
+if os.path.exists(PAPER_PATH):
+    with open(PAPER_PATH, 'rb') as _pf:
+        PAPER_TEXTURE_B64 = base64.b64encode(_pf.read()).decode('utf-8')
+else:
+    PAPER_TEXTURE_B64 = ''
+
+def load_sentences():
+    """Load the list of sentences from the JSON file."""
+    with open(DATA_FILE, 'r', encoding='utf-8') as f:
+        return json.load(f)
+
+SENTENCES = load_sentences()
+
+def current_date_str(tz_name='Asia/Seoul'):
+    """Return the current date as YYYY-MM-DD in the specified timezone."""
+    tz = ZoneInfo(tz_name)
+    now = datetime.datetime.now(tz)
+    return now.strftime('%Y-%m-%d')
+
+def parse_cookies(cookie_header):
+    """
+    Parse the Cookie header into a dictionary.
+    If no cookies are present, return an empty dict.
+    """
+    cookies = {}
+    if not cookie_header:
+        return cookies
+    for part in cookie_header.split(';'):
+        if '=' in part:
+            name, value = part.strip().split('=', 1)
+            cookies[name] = value
+    return cookies
+
+def choose_sentence(user_key: str, date_str: str):
+    """
+    Deterministically choose a sentence index based on the user key and date.
+    This ensures that the same user sees the same sentence during the same day.
+    """
+    seed = f"{user_key}-{date_str}"
+    rnd = random.Random(seed)
+    return rnd.randrange(len(SENTENCES))
+
+class DailySentenceHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != '/':
+            # Only root path is supported
+            self.send_error(404, "Not Found")
+            return
+
+        # Determine current date in Asia/Seoul timezone
+        date_str = current_date_str()
+
+        # Determine user key (based on IP address)
+        user_key = self.client_address[0] or 'anonymous'
+
+        # Parse cookies from headers
+        cookies = parse_cookies(self.headers.get('Cookie'))
+        sentence_id = None
+
+        # Check if we have stored sentence index and date in cookies
+        cookie_date = cookies.get('sentence_date')
+        cookie_index = cookies.get('sentence_id')
+
+        if cookie_date == date_str and cookie_index is not None:
+            try:
+                idx = int(cookie_index)
+                if 0 <= idx < len(SENTENCES):
+                    sentence_id = idx
+            except (ValueError, TypeError):
+                sentence_id = None
+
+        # If we don't have a valid cookie for today, choose a new sentence
+        if sentence_id is None:
+            sentence_id = choose_sentence(user_key, date_str)
+
+        sentence = SENTENCES[sentence_id]
+
+        # Increment global visit counter and build order and time strings
+        global VISIT_COUNT
+        VISIT_COUNT += 1
+        order_str = f"ORDER #{VISIT_COUNT:04d} FOR YOU <3"
+        # Format current datetime in Asia/Seoul timezone (uppercase day and month)
+        now = datetime.datetime.now(ZoneInfo('Asia/Seoul'))
+        datetime_str = now.strftime('%a, %b %d, %Y %H:%M').upper()
+
+        # Build the HTML response with dynamic order and time information
+        html = self.build_html(sentence, order_str, datetime_str)
+
+        # Send response headers
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        # Set cookies to persist the sentence until midnight (max_age in seconds)
+        max_age = 24 * 60 * 60  # 1 day
+        self.send_header('Set-Cookie', f'sentence_id={sentence_id}; Path=/; Max-Age={max_age}; SameSite=Lax')
+        self.send_header('Set-Cookie', f'sentence_date={date_str}; Path=/; Max-Age={max_age}; SameSite=Lax')
+        self.end_headers()
+
+        # Write the HTML body
+        self.wfile.write(html.encode('utf-8'))
+
+    def build_html(self, sentence: dict, order_info: str, datetime_str: str) -> str:
+        """
+        Construct an HTML page that resembles a receipt. This method accepts
+        the selected sentence, an order_info string (e.g., ORDER #0001 FOR YOU <3),
+        and a datetime_str (e.g., MON, MAY 31, 2025 21:58). It then assembles
+        a centered receipt with a paper texture background, a thin slit at
+        the top, star separator, barcode, and closing messages.
+        """
+        header = "Shelfie."
+        quote = sentence['text']
+        author_title = f"{sentence['author']} - {sentence['book_title']}"
+        footer_message = "Reading is the new flex"
+
+        # Star line across the width; use continuous asterisks for a consistent line
+        star_line = '*' * 50
+
+        # Prepare CSS for paper texture background
+        paper_style = ''
+        if PAPER_TEXTURE_B64:
+            paper_style = f"background-image: url('data:image/png;base64,{PAPER_TEXTURE_B64}'); background-size: cover; background-repeat: repeat;"
+
+        return f"""<!doctype html>
+<html lang=\"ko\">
+  <head>
+    <meta charset=\"utf-8\">
+    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, shrink-to-fit=no\">
+    <title>오늘의 문장</title>
+    <style>
+      body {{
+        background-color: #fafaf5;
+        margin: 0;
+        padding: 0;
+        font-family: 'Courier New', Courier, monospace;
+        color: #222;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        min-height: 100vh;
+      }}
+      /* Slot wrapper: provides overflow to hide the receipt before it emerges. No background or border. */
+      .slot-wrapper {{
+        position: relative;
+        width: 360px;
+        height: 500px;
+        overflow: hidden;
+        display: flex;
+        justify-content: center;
+        align-items: flex-start;
+        background-color: transparent;
+        border: none;
+        box-shadow: none;
+      }}
+      /* Visible dark slot bar at the top */
+      .slot-bar {{
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 6px;
+        background-color: #333;
+        border-radius: 4px 4px 0 0;
+        /* Ensure the slot bar stays above the receipt while the receipt drops */
+        z-index: 2;
+      }}
+      /* Receipt slides down from above the slot bar.  The slot bar itself
+         remains fixed and is always visible; the receipt emerges just
+         below it. */
+      .receipt {{
+        position: absolute;
+        top: -110%;
+        left: 50%;
+        transform: translateX(-50%);
+        width: 340px;
+        border: 1px dashed #ccc;
+        padding: 20px 30px;
+        box-shadow: 0 4px 8px rgba(0, 0, 0, 0.05);
+        background-color: #fff;
+        animation: drop-in 1.2s ease-out forwards;
+        z-index: 1;
+      }}
+      @keyframes drop-in {{
+        to {{
+          /* Move the receipt down below the slot bar (6px high) with a small gap */
+          top: 12px;
+        }}
+      }}
+
+      .receipt .header {{
+        font-size: 2em;
+        text-align: center;
+        margin: 0;
+        font-weight: bold;
+      }}
+      .receipt .order-info {{
+        font-size: 0.85em;
+        margin-top: 8px;
+        text-align: left;
+      }}
+      .receipt .datetime {{
+        font-size: 0.85em;
+        margin-top: 2px;
+        text-align: left;
+      }}
+      .receipt .stars {{
+        margin: 12px 0;
+        text-align: center;
+        letter-spacing: 2px;
+        white-space: nowrap;
+      }}
+      .receipt .quote {{
+        font-size: 1.1em;
+        margin: 15px 0;
+        white-space: pre-wrap;
+        padding-left: 10px;
+        padding-right: 10px;
+      }}
+      .receipt .author-title {{
+        font-size: 0.9em;
+        margin-bottom: 15px;
+        text-align: right;
+        padding-left: 10px;
+        padding-right: 10px;
+      }}
+      .receipt .barcode {{
+        height: 50px;
+        width: 66%;
+        margin: 10px auto;
+        background-image: repeating-linear-gradient(90deg,
+            #000 0 4px,
+            transparent 4px 6px,
+            #000 6px 11px,
+            transparent 11px 14px,
+            #000 14px 20px,
+            transparent 20px 23px
+        );
+        background-size: 100% 100%;
+      }}
+      .receipt .thankyou {{
+        font-size: 0.85em;
+        text-align: center;
+        margin-top: 5px;
+        line-height: 1.4;
+      }}
+    </style>
+  </head>
+  <body>
+    <div class=\"slot-wrapper\">
+      <div class=\"slot-bar\"></div>
+      <div class=\"receipt\">
+        <div class=\"header\">{header}</div>
+        <div class=\"order-info\">{order_info}</div>
+        <div class=\"datetime\">{datetime_str}</div>
+        <div class=\"stars\">{star_line}</div>
+        <div class=\"quote\">{quote}</div>
+        <div class=\"author-title\">{author_title}</div>
+        <!-- Star line above the barcode -->
+        <div class=\"stars\">{star_line}</div>
+        <div class=\"barcode\"></div>
+        <div class=\"thankyou\">Thank you for visiting!<br/>See you tomorrow &lt;3</div>
+      </div>
+    </div>
+  </body>
+</html>"""
+
+def run(server_class=HTTPServer, handler_class=DailySentenceHandler, port=8000):
+    """Start the HTTP server on the given port."""
+    server_address = ('', port)
+    httpd = server_class(server_address, handler_class)
+    print(f"Starting daily sentence server on port {port}...")
+    httpd.serve_forever()
+
+if __name__ == '__main__':
+    run()
